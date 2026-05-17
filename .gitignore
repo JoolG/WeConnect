@@ -1,0 +1,34 @@
+# Visual Studio
+.vs/
+bin/
+obj/
+*.sln.DotSettings.user
+*.user
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+node_modules/
+
+# Build results
+[Dd]ebug/
+[Dd]ebugPublic/
+[Rr]elease/
+[Rr]eleases/
+x64/
+x86/
+
+# NuGet
+*.nupkg
+*.snupkg
+.nuget/
+
+# Local Environment
+.env
+.env.local
+
+# IDE
+*.sln.DotSettings
+*.sln.iml

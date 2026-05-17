@@ -1,0 +1,88 @@
+@using LocationGroupMap.Shared
+@using System.Net.Http.Json
+@inject HttpClient Http
+
+<div class="card">
+    <div class="card-header">
+        <h5>Create Group</h5>
+    </div>
+    <div class="card-body">
+        <div class="mb-3">
+            <label class="form-label">Group Name</label>
+            <input type="text" class="form-control" @bind="GroupName" />
+        </div>
+        <div class="mb-3">
+            <label class="form-label">Your Name</label>
+            <input type="text" class="form-control" @bind="DisplayName" />
+        </div>
+        @if (!string.IsNullOrEmpty(ErrorMessage))
+        {
+            <div class="alert alert-danger">@ErrorMessage</div>
+        }
+        <div class="d-grid gap-2">
+            <button class="btn btn-primary" @onclick="CreateGroup" disabled="@IsLoading">
+                @if (IsLoading) { <span>Creating...</span> }
+                else { <span>Create</span> }
+            </button>
+            <button class="btn btn-secondary" @onclick="Cancel">Cancel</button>
+        </div>
+    </div>
+</div>
+
+@code {
+    [Parameter]
+    public EventCallback<Group> OnGroupCreated { get; set; }
+
+    [Parameter]
+    public EventCallback OnCancel { get; set; }
+
+    private string GroupName = "";
+    private string DisplayName = "";
+    private string? ErrorMessage;
+    private bool IsLoading = false;
+
+    private async Task CreateGroup()
+    {
+        if (string.IsNullOrWhiteSpace(GroupName) || string.IsNullOrWhiteSpace(DisplayName))
+        {
+            ErrorMessage = "All fields are required";
+            return;
+        }
+
+        IsLoading = true;
+        ErrorMessage = null;
+
+        try
+        {
+            var request = new CreateGroupRequest
+            {
+                Name = GroupName,
+                DisplayName = DisplayName
+            };
+
+            var response = await Http.PostAsJsonAsync("api/groups/create", request);
+            if (response.IsSuccessStatusCode)
+            {
+                var group = await response.Content.ReadFromJsonAsync<Group>();
+                await OnGroupCreated.InvokeAsync(group);
+            }
+            else
+            {
+                ErrorMessage = "Failed to create group";
+            }
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+        finally
+        {
+            IsLoading = false;
+        }
+    }
+
+    private async Task Cancel()
+    {
+        await OnCancel.InvokeAsync();
+    }
+}

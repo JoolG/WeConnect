@@ -1,0 +1,604 @@
+@page "/"
+@using LocationGroupMap.Shared
+@using Microsoft.AspNetCore.SignalR.Client
+@using System.Net.Http.Json
+@inject NavigationManager Navigation
+@inject HttpClient Http
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<div class="container-fluid vh-100">
+    <div class="row h-100">
+        <div class="col-lg-9 h-100 p-0">
+            <div id="map-container" style="width: 100%; height: 100%; position: relative;">
+                <div id="map" style="width: 100%; height: 100%;"></div>
+            </div>
+        </div>
+        <div class="col-lg-3 h-100 p-3 overflow-auto" style="background-color: #f8f9fa;">
+            <h3>Group Info</h3>
+            
+            @if (!IsLoggedIn)
+            {
+                <div class="mb-3">
+                    <h5>Welcome</h5>
+                    <div class="btn-group-vertical w-100" role="group">
+                        <button class="btn btn-primary" @onclick="() => ShowCreateGroup = true">Create Group</button>
+                        <button class="btn btn-secondary" @onclick="() => ShowJoinGroup = true">Join Group</button>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <div class="alert alert-info" role="alert">
+                    <strong>@CurrentGroup?.Name</strong><br/>
+                    <small>Code: @CurrentGroup?.JoinCode</small>
+                </div>
+
+                <h6>Members (@CurrentGroup?.Members.Count)</h6>
+                <div class="list-group mb-3">
+                    @foreach (var member in CurrentGroup?.Members ?? new())
+                    {
+                        <div class="list-group-item p-2">
+                            <div class="d-flex gap-2 align-items-center">
+                                <div style="background-color: @member.Color; width: 20px; height: 20px; border-radius: 50%;"></div>
+                                <div class="flex-grow-1">
+                                    <small class="d-block"><strong>@member.DisplayName</strong></small>
+                                    @if (member.IsStale)
+                                    {
+                                        <small class="text-danger d-block">No updates</small>
+                                    }
+                                    else
+                                    {
+                                        <small class="text-muted d-block">@member.LastSeenUtc.ToString("HH:mm:ss")</small>
+                                    }
+                                </div>
+                            </div>
+                        </div>
+                    }
+                </div>
+
+                <h6>Meeting Point</h6>
+                @if (CurrentGroup?.MeetingPoint != null)
+                {
+                    <div class="alert alert-warning p-2 mb-3" style="cursor: pointer;" @onclick="BlinkMeetingPoint">
+                        <strong>@CurrentGroup.MeetingPoint.Name</strong><br/>
+                        <small>📍 Set (click to highlight on map)</small>
+                    </div>
+                    <button class="btn btn-danger btn-sm w-100 mb-3" @onclick="ClearMeetingPoint">Clear</button>
+                }
+                else
+                {
+                    <button class="btn btn-sm w-100 mb-3 @(IsSelectingMeetingPoint ? "btn-warning" : "btn-primary")" @onclick="SetMeetingPointHere">
+                        @(IsSelectingMeetingPoint ? "Click map to set point (click again to cancel)" : "Set Meeting Point")
+                    </button>
+                }
+
+                <div class="d-grid gap-2">
+                    <button class="btn btn-outline-danger" @onclick="LeaveGroup">Leave Group</button>
+                </div>
+            }
+
+            @if (ShowCreateGroup)
+            {
+                <CreateGroupForm OnGroupCreated="HandleGroupCreated" OnCancel="() => ShowCreateGroup = false" />
+            }
+
+            @if (ShowJoinGroup)
+            {
+                <JoinGroupForm OnGroupJoined="HandleGroupJoined" OnCancel="() => ShowJoinGroup = false" />
+            }
+
+            <!-- DEBUG: Add fake test persons -->
+            @if (IsLoggedIn)
+            {
+                <hr />
+                <div class="mb-3">
+                    <h6>Debug Tools</h6>
+                    <button class="btn btn-warning btn-sm w-100" @onclick="AddFakeTestPerson">
+                        ➕ Add Test Person ({FakePersonCount})
+                    </button>
+                    @if (FakePersonCount > 0)
+                    {
+                        <button class="btn btn-danger btn-sm w-100 mt-2" @onclick="ClearFakePersons">
+                            🗑️ Clear All Test Persons
+                        </button>
+                    }
+                </div>
+            }
+        </div>
+    </div>
+</div>
+
+@code {
+    private HubConnection? hubConnection;
+    private GroupInfoResponse? CurrentGroup;
+    private int CurrentGroupId;
+    private int CurrentMemberId;
+    private string? CurrentUserId;
+    private bool IsLoggedIn;
+    private int? LocationWatchId;
+    private DotNetObjectReference<Index>? _dotNetRef;
+
+    private bool ShowCreateGroup = false;
+    private bool ShowJoinGroup = false;
+    private int FakePersonCount = 0;
+    private readonly HashSet<int> FakeMemberIds = new();
+    private bool IsSelectingMeetingPoint = false;
+
+    protected override async Task OnInitializedAsync()
+    {
+        // Use session storage or local identification
+        CurrentUserId = Guid.NewGuid().ToString();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            try
+            {
+                var locationData = await JS.InvokeAsync<LocationData>("mapModule.getCurrentLocation");
+                Console.WriteLine($"Got location: {locationData.Latitude}, {locationData.Longitude}, Accuracy: {locationData.Accuracy}");
+                
+                await JS.InvokeVoidAsync("mapModule.initializeMap", "map", 
+                    locationData.Latitude, 
+                    locationData.Longitude, 
+                    19);
+                
+                // Wait a moment for map to initialize, then add the current location marker
+                await Task.Delay(300);
+                
+                var result = await JS.InvokeAsync<bool>("mapModule.showCurrentLocation", "map", 
+                    locationData.Latitude, 
+                    locationData.Longitude, 
+                    locationData.Accuracy);
+                    
+                Console.WriteLine($"Current location marker result: {result}");
+            }
+            catch (Exception ex)
+            {
+                // Fallback to default location if geolocation fails
+                Console.WriteLine($"Geolocation error: {ex.Message}");
+                await JS.InvokeVoidAsync("mapModule.initializeMap", "map", 0, 0, 13);
+            }
+        }
+    }
+
+    private class LocationData
+    {
+        public double Latitude { get; set; }
+        public double Longitude { get; set; }
+        public double Accuracy { get; set; }
+        public double? Speed { get; set; }
+        public double? Course { get; set; }
+    }
+
+    private async Task HandleGroupCreated(Group group)
+    {
+        CurrentGroupId = group.Id;
+        IsLoggedIn = true;
+        ShowCreateGroup = false;
+
+        await LoadGroupInfo();
+
+        if (CurrentMemberId == 0)
+        {
+            CurrentMemberId = CurrentGroup?.Members.FirstOrDefault()?.Id ?? 0;
+        }
+
+        await JoinHub();
+    }
+
+    private async Task HandleGroupJoined((GroupMember member, int groupId) result)
+    {
+        CurrentGroupId = result.groupId;
+        CurrentMemberId = result.member.Id;
+        IsLoggedIn = true;
+        ShowJoinGroup = false;
+
+        await JoinHub();
+        await LoadGroupInfo();
+    }
+
+    private async Task JoinHub()
+    {
+        if (hubConnection is null || hubConnection.State == HubConnectionState.Disconnected)
+        {
+            hubConnection = new HubConnectionBuilder()
+                .WithUrl(new Uri(Http.BaseAddress!, "hubs/location"))
+                .WithAutomaticReconnect()
+                .Build();
+
+            hubConnection.On<GroupInfoResponse>("GroupUpdated", async (groupInfo) =>
+            {
+                CurrentGroup = groupInfo;
+                await UpdateMap();
+                StateHasChanged();
+            });
+
+            await hubConnection.StartAsync();
+            await hubConnection.InvokeAsync("JoinGroupAsync", CurrentGroupId, CurrentMemberId);
+
+            // Start location tracking
+            await StartLocationTracking();
+        }
+    }
+
+    private async Task StartLocationTracking()
+    {
+        try
+        {
+            _dotNetRef ??= DotNetObjectReference.Create(this);
+            var watchOptions = new { enableHighAccuracy = true, timeout = 5000, maximumAge = 0 };
+
+            var initialLocation = await JS.InvokeAsync<LocationData>("mapModule.getCurrentLocation");
+            await HandleLocationUpdate(new LocationUpdate 
+            { 
+                Latitude = initialLocation.Latitude, 
+                Longitude = initialLocation.Longitude, 
+                Accuracy = initialLocation.Accuracy, 
+                Speed = initialLocation.Speed, 
+                Course = initialLocation.Course 
+            });
+
+            LocationWatchId = await JS.InvokeAsync<int>("mapModule.watchLocation", _dotNetRef, watchOptions);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Location tracking error: {ex.Message}");
+        }
+    }
+
+    [JSInvokable]
+    public async Task HandleLocationUpdate(LocationUpdate location)
+    {
+        if (location == null) return;
+
+        if (CurrentMemberId > 0 && hubConnection?.State == HubConnectionState.Connected)
+        {
+            await hubConnection.InvokeAsync("UpdateLocationAsync", 
+                CurrentMemberId,
+                location.Latitude,
+                location.Longitude,
+                location.Speed,
+                location.Course);
+        }
+        
+        // Update the visual marker showing your current location
+        try
+        {
+            await JS.InvokeAsync<bool>("mapModule.showCurrentLocation", "map",
+                location.Latitude,
+                location.Longitude,
+                location.Accuracy ?? 50);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error updating location marker: {ex.Message}");
+        }
+    }
+
+    public class LocationUpdate
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("latitude")]
+        public double Latitude { get; set; }
+        
+        [System.Text.Json.Serialization.JsonPropertyName("longitude")]
+        public double Longitude { get; set; }
+        
+        [System.Text.Json.Serialization.JsonPropertyName("accuracy")]
+        public double? Accuracy { get; set; }
+        
+        [System.Text.Json.Serialization.JsonPropertyName("speed")]
+        public double? Speed { get; set; }
+        
+        [System.Text.Json.Serialization.JsonPropertyName("course")]
+        public double? Course { get; set; }
+    }
+
+    private async Task LoadGroupInfo()
+    {
+        try
+        {
+            CurrentGroup = await Http.GetFromJsonAsync<GroupInfoResponse>($"api/groups/{CurrentGroupId}");
+            await UpdateMap();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error loading group: {ex.Message}");
+        }
+    }
+
+    private async Task UpdateMap()
+    {
+        if (CurrentGroup != null)
+        {
+            await JS.InvokeVoidAsync("mapModule.updateMarkers", "map", CurrentGroup.Members, CurrentGroup.MeetingPoint, CurrentMemberId);
+        }
+    }
+
+    public class MeetingPointSelection
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("latitude")]
+        public double Latitude { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("longitude")]
+        public double Longitude { get; set; }
+    }
+
+    [JSInvokable]
+    public async Task HandleMeetingPointSelected(MeetingPointSelection selected)
+    {
+        try
+        {
+            if (selected == null || CurrentGroupId <= 0)
+            {
+                return;
+            }
+
+            var request = new CreateMeetingPointRequest
+            {
+                Latitude = selected.Latitude,
+                Longitude = selected.Longitude,
+                Name = "Meeting Point"
+            };
+
+            await Http.PostAsJsonAsync($"api/meetingpoints/{CurrentGroupId}", request);
+            await LoadGroupInfo();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error setting meeting point from map click: {ex.Message}");
+        }
+        finally
+        {
+            IsSelectingMeetingPoint = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task BlinkMeetingPoint()
+    {
+        try
+        {
+            if (CurrentGroup?.MeetingPoint == null)
+            {
+                return;
+            }
+
+            await JS.InvokeVoidAsync("mapModule.blinkMeetingPoint", "map", 1800);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error blinking meeting point: {ex.Message}");
+        }
+    }
+
+    private async Task SetMeetingPointHere()
+    {
+        if (CurrentGroupId <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _dotNetRef ??= DotNetObjectReference.Create(this);
+
+            if (IsSelectingMeetingPoint)
+            {
+                await JS.InvokeVoidAsync("mapModule.disableMeetingPointSelection", "map");
+                IsSelectingMeetingPoint = false;
+                return;
+            }
+
+            IsSelectingMeetingPoint = true;
+            await JS.InvokeVoidAsync("mapModule.enableMeetingPointSelection", "map", _dotNetRef);
+        }
+        catch (Exception ex)
+        {
+            IsSelectingMeetingPoint = false;
+            Console.WriteLine($"Error enabling meeting point selection: {ex.Message}");
+        }
+    }
+
+    private async Task ClearMeetingPoint()
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("mapModule.disableMeetingPointSelection", "map");
+            IsSelectingMeetingPoint = false;
+            await Http.DeleteAsync($"api/meetingpoints/{CurrentGroupId}");
+            await LoadGroupInfo();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error clearing meeting point: {ex.Message}");
+        }
+    }
+
+    private void LeaveGroup()
+    {
+        IsLoggedIn = false;
+        CurrentGroup = null;
+        CurrentGroupId = 0;
+        CurrentMemberId = 0;
+        hubConnection?.DisposeAsync();
+    }
+
+    private async Task AddFakeTestPerson()
+    {
+        try
+        {
+            // Note: In a real app, you'd have a dedicated endpoint for test data
+            // For now, we'll just create a new member by "joining" the group
+            // This requires the group to have a join code available
+            
+            var displayName = "Test User " + (FakePersonCount + 1);
+            
+            var request = new JoinGroupRequest
+            {
+                JoinCode = CurrentGroup?.JoinCode ?? "",
+                DisplayName = displayName
+            };
+
+            var response = await Http.PostAsJsonAsync("api/groups/join", request);
+            
+            if (response.IsSuccessStatusCode)
+            {
+                var member = await response.Content.ReadFromJsonAsync<GroupMember>();
+
+                if (member != null)
+                {
+                    FakeMemberIds.Add(member.Id);
+
+                    try
+                    {
+                        var ownMember = CurrentGroup?.Members.FirstOrDefault(m => m.Id == CurrentMemberId);
+                        double originLatitude;
+                        double originLongitude;
+
+                        if (ownMember?.Latitude != null && ownMember?.Longitude != null)
+                        {
+                            originLatitude = ownMember.Latitude.Value;
+                            originLongitude = ownMember.Longitude.Value;
+                        }
+                        else
+                        {
+                            var currentLocation = await JS.InvokeAsync<LocationData>("mapModule.getCurrentLocation");
+                            originLatitude = currentLocation.Latitude;
+                            originLongitude = currentLocation.Longitude;
+                        }
+
+                        var fakeIndex = FakePersonCount + 1;
+                        var distanceMeters = 25 + ((fakeIndex - 1) * 15);
+                        var bearing = (fakeIndex * 67) % 360;
+                        var (latitude, longitude) = CalculateCoordinates(
+                            originLatitude,
+                            originLongitude,
+                            distanceMeters,
+                            bearing);
+
+                        var locationRequest = new LocationUpdateRequest
+                        {
+                            Latitude = latitude,
+                            Longitude = longitude,
+                            Course = bearing
+                        };
+
+                        var locationResponse = await Http.PostAsJsonAsync($"api/locations/{member.Id}", locationRequest);
+                        if (!locationResponse.IsSuccessStatusCode)
+                        {
+                            Console.WriteLine($"Failed to assign fake location for {displayName}: {locationResponse.StatusCode}");
+                        }
+                    }
+                    catch (Exception locationEx)
+                    {
+                        Console.WriteLine($"Could not assign fake location for {displayName}: {locationEx.Message}");
+                    }
+                }
+
+                FakePersonCount++;
+                await LoadGroupInfo();
+                Console.WriteLine($"Added test person: {displayName}");
+            }
+            else
+            {
+                Console.WriteLine($"Failed to add test person: {response.StatusCode}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error adding fake test person: {ex.Message}");
+        }
+    }
+
+    private async Task ClearFakePersons()
+    {
+        try
+        {
+            if (CurrentGroupId <= 0)
+            {
+                return;
+            }
+
+            var idsToDelete = new HashSet<int>(FakeMemberIds);
+
+            foreach (var member in CurrentGroup?.Members ?? new())
+            {
+                if (member.Id != CurrentMemberId && member.DisplayName.StartsWith("Test User ", StringComparison.OrdinalIgnoreCase))
+                {
+                    idsToDelete.Add(member.Id);
+                }
+            }
+
+            foreach (var memberId in idsToDelete)
+            {
+                try
+                {
+                    var response = await Http.DeleteAsync($"api/groups/{CurrentGroupId}/members/{memberId}");
+                    if (!response.IsSuccessStatusCode && response.StatusCode != System.Net.HttpStatusCode.NotFound)
+                    {
+                        Console.WriteLine($"Failed to remove test person {memberId}: {response.StatusCode}");
+                    }
+                }
+                catch (Exception deleteEx)
+                {
+                    Console.WriteLine($"Error removing test person {memberId}: {deleteEx.Message}");
+                }
+            }
+
+            FakeMemberIds.Clear();
+            FakePersonCount = 0;
+            await LoadGroupInfo();
+            StateHasChanged();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error clearing fake persons: {ex.Message}");
+        }
+    }
+
+    // Calculate new coordinates given a starting point, distance in meters, and bearing in degrees
+    private (double Latitude, double Longitude) CalculateCoordinates(
+        double startLat, double startLng, double distanceMeters, double bearing)
+    {
+        const double EarthRadiusMeters = 6371000;
+        
+        // Convert to radians
+        double lat1 = startLat * Math.PI / 180.0;
+        double lng1 = startLng * Math.PI / 180.0;
+        double bearingRad = bearing * Math.PI / 180.0;
+        double d = distanceMeters / EarthRadiusMeters;
+
+        double lat2 = Math.Asin(
+            Math.Sin(lat1) * Math.Cos(d) +
+            Math.Cos(lat1) * Math.Sin(d) * Math.Cos(bearingRad)
+        );
+
+        double lng2 = lng1 + Math.Atan2(
+            Math.Sin(bearingRad) * Math.Sin(d) * Math.Cos(lat1),
+            Math.Cos(d) - Math.Sin(lat1) * Math.Sin(lat2)
+        );
+
+        // Convert back to degrees
+        return (lat2 * 180.0 / Math.PI, lng2 * 180.0 / Math.PI);
+    }
+
+    async ValueTask IAsyncDisposable.DisposeAsync()
+    {
+        if (LocationWatchId.HasValue)
+        {
+            await JS.InvokeVoidAsync("mapModule.stopWatchingLocation", LocationWatchId.Value);
+        }
+
+        await JS.InvokeVoidAsync("mapModule.disableMeetingPointSelection", "map");
+
+        _dotNetRef?.Dispose();
+
+        if (hubConnection is not null)
+        {
+            await hubConnection.DisposeAsync();
+        }
+    }
+}

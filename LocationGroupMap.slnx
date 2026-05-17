@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="LocationGroupMap.Api/LocationGroupMap.Api.csproj" />
+  <Project Path="LocationGroupMap.Blazor/LocationGroupMap.Blazor.csproj" />
+  <Project Path="LocationGroupMap.Shared/LocationGroupMap.Shared.csproj" />
+</Solution>
